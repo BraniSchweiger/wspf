@@ -1,5 +1,11 @@
 ﻿# wspf
 
+<div align="center">
+
+[![Release](https://img.shields.io/github/v/release/BraniSchweiger/wspf?label=release&color=2E7D32)](https://github.com/BraniSchweiger/wspf/releases/latest) [![Downloads](https://img.shields.io/github/downloads/BraniSchweiger/wspf/total?color=1565C0&logo=android)](https://github.com/BraniSchweiger/wspf/releases) [![Stars](https://img.shields.io/github/stars/BraniSchweiger/wspf?color=F9A825&style=flat&logo=github)](https://github.com/BraniSchweiger/wspf/stargazers) [![Forks](https://img.shields.io/github/forks/BraniSchweiger/wspf?color=9E9E9E&style=flat&logo=github)](https://github.com/BraniSchweiger/wspf/forks) ![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?logo=kotlin) ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white)
+
+</div>
+
 Android-приложение, которое пробрасывает локальный WebSocket-порт с
 `127.0.0.1` на Wi-Fi-адрес телефона, чтобы к нему можно было обратиться
 из локальной сети.
