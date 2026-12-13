@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Современный градиентный фон адаптивной иконки (telegram blue) -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:type="linear"
+        android:startColor="#3CBBFE"
+        android:centerColor="#229ED9"
+        android:endColor="#1565C0"
+        android:angle="315" />
+</shape>

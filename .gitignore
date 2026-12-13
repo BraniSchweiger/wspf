@@ -1,0 +1,20 @@
+# Портативный тулчейн и кеш Gradle — не для коммита
+tools/
+jdk-tmp/
+.gradle-home/
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+keystore.properties
+*.jks
+*.keystore
+# локальные рабочие файлы (в репозиторий не коммитятся)
+.agents/
+skills-lock.json
+AGENTS.md
+# из docs в репозиторий только итоговые картинки
+docs/*
+!docs/screenshot.png
+!docs/usage-diagram.png
