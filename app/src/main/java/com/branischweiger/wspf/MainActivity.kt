@@ -9,27 +9,35 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +58,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.Serializable
 
 class MainActivity : ComponentActivity() {
 
@@ -57,7 +66,14 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        // Тема только светлая — иконки статус-бара принудительно тёмные,
+        // иначе на свежих Android авто-выбор даёт белый текст на светлом фоне.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                scrim = 0,
+                darkScrim = 0,
+            ),
+        )
         super.onCreate(savedInstanceState)
         val store = (application as PortForwardsApp).ruleStore
         setContent {
@@ -76,24 +92,57 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** Черновик правила для редактирования: порты как строки (пустые = не заданы). */
+private data class RuleDraft(
+    val id: Long,
+    val name: String,
+    val localPort: String,
+    val externalPort: String,
+) : Serializable
+
+/** Правила, собранные из черновиков: валидность и ошибки для отображения. */
+private data class RuleUi(
+    val id: Long,
+    val name: String,
+    val localPort: Int?,
+    val probe: String?,          // null | "checking" | "ok" | "fail"
+    val externalPort: Int?,      // итоговый: ручной или авто-предложенный
+    val suggestedExternal: Int?,
+    val error: String?,
+    val ruleStatus: String?,     // ошибка привязки от сервиса
+) {
+    val complete: Boolean get() = localPort != null && externalPort != null && error == null
+}
+
 /**
- * Единственный экран: выбор порта в главном окне (ручной ввод + проверка),
- * внешний порт — следующий доступный автоматически или вручную,
- * одна большая кнопка «Запустить/Остановить проброс», трафик под ней.
+ * Главный экран: список правил проброса (добавление/удаление, ручной ввод +
+ * проверка портов), внешний порт — следующий свободный автоматически или
+ * вручную, одна большая кнопка «Запустить/Остановить проброс», суммарный
+ * трафик под ней. Контент прокручивается — в горизонтальной ориентации и на
+ * коротких экранах всё доступно.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(store: RuleStore) {
     val context = LocalContext.current
-    val rule by store.rule.collectAsStateWithLifecycle()
     val running by ServiceState.running.collectAsStateWithLifecycle()
     val wifiIp by ServiceState.wifiIp.collectAsStateWithLifecycle()
     val ruleStatus by ServiceState.ruleStatus.collectAsStateWithLifecycle()
 
-    var localPort by rememberSaveable { mutableStateOf(rule?.localPort?.toString() ?: "") }
-    var externalPort by rememberSaveable { mutableStateOf(rule?.externalPort?.toString() ?: "") }
-    var checkResult by remember { mutableStateOf<String?>(null) } // null | "checking" | "ok" | "fail"
-    var suggestedPort by remember { mutableStateOf<Int?>(null) }
+    val saved = store.rules.value
+    var drafts by rememberSaveable {
+        mutableStateOf(
+            if (saved.isEmpty()) listOf(RuleDraft(System.currentTimeMillis(), "", "", ""))
+            else saved.map {
+                RuleDraft(it.id, it.name, it.localPort.toString(), it.externalPort.toString())
+            },
+        )
+    }
+
+    // результаты проверки локальных портов и авто-предложения внешних,
+    // по id каждого черновика
+    var probes by remember { mutableStateOf<Map<Long, String>>(emptyMap()) }
+    var suggestions by remember { mutableStateOf<Map<Long, Int?>>(emptyMap()) }
 
     // счётчики трафика обновляем раз в секунду
     var tick by remember { mutableStateOf(0) }
@@ -105,46 +154,76 @@ fun MainScreen(store: RuleStore) {
     }
     val traffic = remember(tick) { ServiceState.trafficSnapshot() }
 
-    // проверка активности локального порта
-    LaunchedEffect(localPort) {
-        val p = localPort.toIntOrNull()
-        if (p == null || p !in 1..65534) {
-            checkResult = null
-            return@LaunchedEffect
+    // для каждого черновика: слушается ли локальный порт и какой внешний
+    // предложить (следующий свободный после локального, не пересекающийся
+    // с портами других правил). Ключ — только порты: ввод названия не
+    // перезапускает проверку.
+    val probeKey = drafts.map { Triple(it.id, it.localPort, it.externalPort) }
+    LaunchedEffect(probeKey) {
+        val manualExts = drafts.mapNotNull { it.externalPort.toIntOrNull() }
+        var newProbes = emptyMap<Long, String>()
+        var newSuggestions = emptyMap<Long, Int?>()
+        for (d in drafts) {
+            val p = d.localPort.toIntOrNull()
+            if (p == null || p !in 1..65534) continue
+            newProbes = newProbes + (d.id to "checking")
+            probes = newProbes
+            newProbes = newProbes + (d.id to if (PortProber.isListening(p)) "ok" else "fail")
+            val used = drafts.filter { it.id != d.id }
+                .mapNotNull { it.localPort.toIntOrNull() } + manualExts
+            var candidate = p + 1
+            while (candidate <= 65535 &&
+                (PortProber.isListening(candidate) || candidate in used)
+            ) candidate++
+            newSuggestions = newSuggestions + (d.id to candidate.takeIf { it <= 65535 })
         }
-        checkResult = "checking"
-        checkResult = if (PortProber.isListening(p)) "ok" else "fail"
+        probes = newProbes
+        suggestions = newSuggestions
     }
 
-    // внешний порт по умолчанию — следующий свободный после локального
-    LaunchedEffect(localPort) {
-        val p = localPort.toIntOrNull()
-        if (p == null || p !in 1..65534) {
-            suggestedPort = null
-            return@LaunchedEffect
+    // внешние порты, вручную введённые более чем в одном правиле
+    val dupManualExts = drafts.mapNotNull { it.externalPort.toIntOrNull() }
+        .groupingBy { it }.eachCount()
+        .filterValues { it > 1 }.keys
+
+    val uiRules = remember(drafts, probes, suggestions, dupManualExts, ruleStatus) {
+        drafts.map { d ->
+            val local = d.localPort.toIntOrNull()?.takeIf { it in 1..65534 }
+            val extManual = d.externalPort.toIntOrNull()?.takeIf { it in 1..65535 }
+            val ext = extManual ?: suggestions[d.id]
+            val error = when {
+                d.externalPort.isNotBlank() && extManual == null ->
+                    "Введите корректный внешний порт (1–65535)"
+                local != null && ext != null && local == ext ->
+                    "Внешний порт должен отличаться от порта на телефоне"
+                extManual != null && extManual in dupManualExts ->
+                    "Внешний порт уже используется в другом правиле"
+                else -> null
+            }
+            RuleUi(
+                id = d.id,
+                name = d.name,
+                localPort = local,
+                probe = probes[d.id],
+                externalPort = ext,
+                suggestedExternal = suggestions[d.id],
+                error = error,
+                ruleStatus = ruleStatus[d.id],
+            )
         }
-        var candidate = p + 1
-        while (candidate <= 65535 && PortProber.isListening(candidate)) candidate++
-        suggestedPort = if (candidate <= 65535) candidate else null
     }
+    val completeRules = uiRules.filter { it.complete }
 
-    val local = localPort.toIntOrNull()
-    val validLocal = local != null && local in 1..65534
-    val extManual = externalPort.toIntOrNull()
-    val ext = extManual ?: suggestedPort
-    val validExt = ext != null && ext in 1..65535
-    // внешний порт не может совпадать с внутренним
-    val portConflict = validLocal && validExt && local == ext
-    val valid = validLocal && validExt && !portConflict
-
-    // автосохранение правила при валидных значениях (debounce, чтобы не
+    // автосохранение полностью валидных правил (debounce, чтобы не
     // пересоздавать сокеты на каждый символ ввода)
-    LaunchedEffect(localPort, externalPort) {
+    LaunchedEffect(uiRules) {
         delay(800)
-        if (valid) store.save(local!!, ext!!)
+        store.save(
+            completeRules.map {
+                ForwardRule(it.id, it.name, it.localPort!!, it.externalPort!!)
+            },
+        )
     }
-
-    val status = rule?.id?.let { ruleStatus[it] }
 
     // проверка новой версии на GitHub Releases — раз в запуск;
     // если пользователь уже скрыл уведомление об этой версии — не показываем
@@ -180,21 +259,25 @@ fun MainScreen(store: RuleStore) {
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(16.dp),
+                    .padding(horizontal = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // --- большая круглая кнопка запуска/остановки ---
+                // --- фиксированный верх: кнопка запуска и статус ---
                 FloatingActionButton(
                     onClick = {
                         if (running) {
                             stopForwardService(context)
-                        } else if (valid) {
+                        } else if (completeRules.isNotEmpty()) {
                             (context as? MainActivity)?.ensureNotifPermission()
-                            store.save(local!!, ext!!)
+                            store.save(
+                                completeRules.map {
+                                    ForwardRule(it.id, it.name, it.localPort!!, it.externalPort!!)
+                                },
+                            )
                             startForwardService(context)
                         }
-                        // при невалидных полях кнопка молчит — ошибка видна под полями
+                        // без валидных правил кнопка молчит — ошибки видны в карточках
                     },
                     modifier = Modifier.size(112.dp),
                     shape = CircleShape,
@@ -213,10 +296,13 @@ fun MainScreen(store: RuleStore) {
                 // --- статус под кнопкой ---
                 when {
                     !running -> Text(
-                        if (validLocal && validExt && !portConflict) {
-                            "Готово к запуску: 127.0.0.1:$local → порт $ext на Wi-Fi-адресе"
-                        } else {
+                        if (completeRules.isEmpty()) {
                             "Проброс остановлен"
+                        } else {
+                            "Готово к запуску:\n" + completeRules.joinToString("\n") { r ->
+                                val name = if (r.name.isNotBlank()) "${r.name}: " else ""
+                                "${name}127.0.0.1:${r.localPort} → Wi-Fi:${r.externalPort}"
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         textAlign = TextAlign.Center,
@@ -226,93 +312,68 @@ fun MainScreen(store: RuleStore) {
                         style = MaterialTheme.typography.bodySmall,
                     )
                     else -> {
-                        val t = rule?.id?.let { traffic[it] }
+                        val totalIn = traffic.values.sumOf { it[0] }
+                        val totalOut = traffic.values.sumOf { it[1] }
                         Text(
-                            "$wifiIp:$ext\n" +
-                                "↓ ${formatBytes(t?.get(0) ?: 0L)}   ↑ ${formatBytes(t?.get(1) ?: 0L)}",
+                            "$wifiIp\n" +
+                                "↓ ${formatBytes(totalIn)}   ↑ ${formatBytes(totalOut)}",
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center,
                         )
                     }
                 }
-                if (status != null) {
-                    Text(
-                        status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center,
-                    )
-                }
 
-                // --- выбор портов ---
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TextField(
-                            value = localPort,
-                            onValueChange = { v -> if (v.all { it.isDigit() } && v.length <= 5) localPort = v },
-                            label = { Text("Порт на телефоне (127.0.0.1)") },
-                            singleLine = true,
-                            isError = checkResult == "fail",
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            trailingIcon = {
-                                when (checkResult) {
-                                    "ok" -> Text("✔", color = MaterialTheme.colorScheme.primary)
-                                    "fail" -> Text("✖", color = MaterialTheme.colorScheme.error)
-                                    else -> { /* пусто или "checking" */ }
+                // --- прокручиваемый блок правил ---
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    uiRules.forEachIndexed { index, r ->
+                        val d = drafts[index]
+                        RuleCard(
+                            index = index,
+                            rule = r,
+                            nameText = d.name,
+                            localText = d.localPort,
+                            externalText = d.externalPort,
+                            onNameChange = { v ->
+                                drafts = drafts.map {
+                                    if (it.id == r.id) it.copy(name = v) else it
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            onLocalChange = { v ->
+                                drafts = drafts.map {
+                                    if (it.id == r.id) it.copy(localPort = v) else it
+                                }
+                            },
+                            onExternalChange = { v ->
+                                drafts = drafts.map {
+                                    if (it.id == r.id) it.copy(externalPort = v) else it
+                                }
+                            },
+                            onDelete = { drafts = drafts.filterNot { it.id == r.id } },
                         )
-                        when (checkResult) {
-                            "checking" -> Text(
-                                "Проверяю, слушается ли порт…",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            "ok" -> Text(
-                                "Порт слушается на 127.0.0.1 — можно пробрасывать",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            "fail" -> Text(
-                                "На порту никто не слушает — проброс работать не будет",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            null -> {}
-                        }
-                        TextField(
-                            value = externalPort,
-                            onValueChange = { v -> if (v.all { it.isDigit() } && v.length <= 5) externalPort = v },
-                            label = { Text("Внешний порт (на Wi-Fi-адрес)") },
-                            singleLine = true,
-                            isError = portConflict,
-                            supportingText = if (externalPort.isBlank() && suggestedPort != null) {
-                                { Text("автоматически: ${suggestedPort}") }
-                            } else null,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (portConflict) {
-                            Text(
-                                "Внешний порт должен отличаться от порта на телефоне",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
                     }
-                }
 
-                if (!running && localPort.isEmpty()) {
-                    Text(
-                        "Введите порт, который слушается на 127.0.0.1 " +
-                            "(например, WebSocket-прокси Telegram).",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                    // --- добавление правила ---
+                    TextButton(onClick = {
+                        drafts = drafts + RuleDraft(System.currentTimeMillis(), "", "", "")
+                    }) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Text("  Добавить правило")
+                    }
+
+                    if (drafts.isEmpty() || (drafts.size == 1 && drafts[0].localPort.isEmpty())) {
+                        Text(
+                            "Введите порт, который слушается на 127.0.0.1 " +
+                                "(например, WebSocket-прокси Telegram).",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
         }
@@ -343,6 +404,116 @@ fun MainScreen(store: RuleStore) {
                     }) { Text("Позже") }
                 },
             )
+        }
+    }
+}
+
+/** Карточка одного правила: название, два поля портов в ряд, ошибки, удаление. */
+@Composable
+private fun RuleCard(
+    index: Int,
+    rule: RuleUi,
+    nameText: String,
+    localText: String,
+    externalText: String,
+    onNameChange: (String) -> Unit,
+    onLocalChange: (String) -> Unit,
+    onExternalChange: (String) -> Unit,
+    onDelete: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Правило ${index + 1}",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                TextField(
+                    value = nameText,
+                    onValueChange = onNameChange,
+                    label = { Text("Название (необязательно)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                )
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "Удалить правило ${index + 1}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                TextField(
+                    value = localText,
+                    onValueChange = { v -> if (v.all { it.isDigit() } && v.length <= 5) onLocalChange(v) },
+                    label = { Text("Телефон") },
+                    singleLine = true,
+                    isError = rule.probe == "fail",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    trailingIcon = {
+                        when (rule.probe) {
+                            "ok" -> Text("✔", color = MaterialTheme.colorScheme.primary)
+                            "fail" -> Text("✖", color = MaterialTheme.colorScheme.error)
+                            else -> { /* пусто или "checking" */ }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TextField(
+                    value = externalText,
+                    onValueChange = { v -> if (v.all { it.isDigit() } && v.length <= 5) onExternalChange(v) },
+                    label = { Text("Внешний") },
+                    singleLine = true,
+                    isError = rule.error != null && rule.localPort != null,
+                    supportingText = if (rule.externalPort == null && rule.suggestedExternal != null) {
+                        { Text("авто: ${rule.suggestedExternal}") }
+                    } else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            when (rule.probe) {
+                "checking" -> Text(
+                    "Проверяю, слушается ли порт…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                "ok" -> Text(
+                    "Порт слушается на 127.0.0.1 — можно пробрасывать",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                "fail" -> Text(
+                    "На порту никто не слушает — проброс работать не будет",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                null -> {}
+            }
+            rule.error?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            rule.ruleStatus?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }

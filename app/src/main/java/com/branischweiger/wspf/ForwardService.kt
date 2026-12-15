@@ -49,7 +49,7 @@ class ForwardService : Service() {
                     val ip = wifiIp()
                     currentIp = ip
                     ServiceState.setWifiIp(ip)
-                    if (ip != null) engine.restartAll(listOfNotNull(store.rule.value), ip)
+                    if (ip != null) engine.restartAll(store.rules.value, ip)
                     updateNotification(if (ip == null) "Wi-Fi недоступен" else null)
                 }
             }
@@ -79,7 +79,7 @@ class ForwardService : Service() {
                 } else if (ip != currentIp) {
                     currentIp = ip
                     ServiceState.setWifiIp(ip)
-                    engine.restartAll(listOfNotNull(store.rule.value), ip)
+                    engine.restartAll(store.rules.value, ip)
                     updateNotification(null)
                 }
                 delay(IP_POLL_MS)
@@ -88,11 +88,11 @@ class ForwardService : Service() {
 
         rulesJob?.cancel()
         rulesJob = scope.launch {
-            store.rule.collectLatest { rule ->
+            store.rules.collectLatest { rules ->
                 val ip = currentIp
                 if (ip != null) {
-                    engine.restartAll(listOfNotNull(rule), ip)
-                    // порт в уведомлении должен совпадать с текущим правилом
+                    engine.restartAll(rules, ip)
+                    // порты в уведомлении должны совпадать с текущими правилами
                     updateNotification(null)
                 }
             }
@@ -131,9 +131,15 @@ class ForwardService : Service() {
 
     private fun updateNotification(wifiOverride: String?) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val port = store.rule.value?.externalPort
+        val ports = store.rules.value.joinToString(", ") {
+            if (it.name.isNotBlank()) "${it.name} (${it.externalPort})"
+            else it.externalPort.toString()
+        }
         val text = wifiOverride
-            ?: currentIp?.let { if (port != null) "Проброс на $it:$port" else "Проброс на $it" }
+            ?: currentIp?.let {
+                if (ports.isNotEmpty()) "Проброс на $it: $ports"
+                else "Правила проброса не заданы"
+            }
             ?: "Ожидание Wi-Fi"
         nm.notify(NOTIFICATION_ID, buildNotification(text))
     }
