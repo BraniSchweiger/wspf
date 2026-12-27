@@ -2,4 +2,6 @@
 <resources>
     <!-- телеграм-синий -->
     <color name="ic_launcher_background">#229ED9</color>
+    <!-- фирменный акцент wspf (цвет уведомления) -->
+    <color name="wspf_accent">#1565C0</color>
 </resources>

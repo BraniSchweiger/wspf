@@ -11,6 +11,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +50,7 @@ class ForwardService : Service() {
                     val ip = wifiIp()
                     currentIp = ip
                     ServiceState.setWifiIp(ip)
-                    if (ip != null) engine.restartAll(listOfNotNull(store.rule.value), ip)
+                    if (ip != null) engine.restartAll(store.rules.value, ip)
                     updateNotification(if (ip == null) "Wi-Fi недоступен" else null)
                 }
             }
@@ -79,7 +80,7 @@ class ForwardService : Service() {
                 } else if (ip != currentIp) {
                     currentIp = ip
                     ServiceState.setWifiIp(ip)
-                    engine.restartAll(listOfNotNull(store.rule.value), ip)
+                    engine.restartAll(store.rules.value, ip)
                     updateNotification(null)
                 }
                 delay(IP_POLL_MS)
@@ -88,11 +89,11 @@ class ForwardService : Service() {
 
         rulesJob?.cancel()
         rulesJob = scope.launch {
-            store.rule.collectLatest { rule ->
+            store.rules.collectLatest { rules ->
                 val ip = currentIp
                 if (ip != null) {
-                    engine.restartAll(listOfNotNull(rule), ip)
-                    // порт в уведомлении должен совпадать с текущим правилом
+                    engine.restartAll(rules, ip)
+                    // порты в уведомлении должны совпадать с текущими правилами
                     updateNotification(null)
                 }
             }
@@ -131,9 +132,11 @@ class ForwardService : Service() {
 
     private fun updateNotification(wifiOverride: String?) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val port = store.rule.value?.externalPort
         val text = wifiOverride
-            ?: currentIp?.let { if (port != null) "Проброс на $it:$port" else "Проброс на $it" }
+            ?: currentIp?.let {
+                if (store.rules.value.isEmpty()) "Правила проброса не заданы"
+                else "Проброс активен · $it"
+            }
             ?: "Ожидание Wi-Fi"
         nm.notify(NOTIFICATION_ID, buildNotification(text))
     }
@@ -154,15 +157,28 @@ class ForwardService : Service() {
             android.content.Intent(this, ForwardService::class.java).setAction(ACTION_RESTART),
             android.app.PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_forward)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
+            .setColor(ContextCompat.getColor(this, R.color.wspf_accent))
             .setOngoing(true)
             .setContentIntent(contentIntent)
-            .addAction(R.drawable.ic_action_stop, getString(R.string.action_stop), stopIntent)
+            // порядок как в макете шторки: сначала «Перезапустить»,
+            // затем основное действие «Остановить»
             .addAction(R.drawable.ic_action_restart, getString(R.string.action_restart), restartIntent)
-            .build()
+            .addAction(R.drawable.ic_action_stop, getString(R.string.action_stop), stopIntent)
+        // при раскрытии — по строке на правило: «Название → порт»
+        val rules = store.rules.value
+        if (rules.isNotEmpty()) {
+            val style = NotificationCompat.InboxStyle()
+            rules.forEach { r ->
+                val name = if (r.name.isNotBlank()) r.name else "Правило"
+                style.addLine("$name → ${r.externalPort}")
+            }
+            builder.setStyle(style)
+        }
+        return builder.build()
     }
 
     private fun createChannel() {

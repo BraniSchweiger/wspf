@@ -14,7 +14,13 @@ keystore.properties
 .agents/
 skills-lock.json
 AGENTS.md
-# из docs в репозиторий только итоговые картинки
+# из docs в репозиторий только итоговые картинки и галерея
 docs/*
-!docs/screenshot.png
 !docs/usage-diagram.png
+!docs/screenshots.md
+!docs/screenshot-light.png
+!docs/screenshot-dark.png
+!docs/landscape-light.png
+!docs/landscape-dark.png
+!docs/notification.png
+!docs/quicksettings.png
