@@ -1,5 +1,6 @@
 package com.branischweiger.wspf
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -20,6 +21,10 @@ object UpdateChecker {
     /** Страница последнего релиза — открывается в браузере по тапу. */
     const val RELEASES_PAGE = "https://github.com/branischweiger/wspf/releases/latest"
 
+    /** Все релизы сразу (у проекта их мало — одна страница, per_page=100). */
+    private const val RELEASES_API_URL =
+        "https://api.github.com/repos/branischweiger/wspf/releases?per_page=100"
+
     /**
      * Возвращает тег более новой версии (например, "0.2a") или null,
      * если новее не чего нет / проверить не удалось. Вызывать не из main-потока.
@@ -38,6 +43,39 @@ object UpdateChecker {
             val json = conn.inputStream.bufferedReader().use { it.readText() }
             val tag = JSONObject(json).optString("tag_name").trim().removePrefix("v")
             if (tag.isNotEmpty() && isNewer(tag, currentVersion)) tag else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Суммарное число скачиваний ВСЕХ APK всех релизов (download_count
+     * каждого ассета каждого релиза — то, что показывает бейдж shields.io
+     * /total). null — не удалось получить (нет сети / лимит API).
+     * Вызывать не из main-потока.
+     */
+    fun fetchTotalDownloads(): Int? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "wspf-app")
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val releases = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
+            var sum = 0
+            for (i in 0 until releases.length()) {
+                val assets = releases.optJSONObject(i)?.optJSONArray("assets") ?: continue
+                for (j in 0 until assets.length()) {
+                    sum += assets.optJSONObject(j)?.optInt("download_count", 0) ?: 0
+                }
+            }
+            sum
         } catch (_: Exception) {
             null
         } finally {

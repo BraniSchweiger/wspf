@@ -24,3 +24,6 @@ docs/*
 !docs/landscape-dark.png
 !docs/notification.png
 !docs/quicksettings.png
+!docs/settings.png
+!docs/settings-dark.png
+build-live.log

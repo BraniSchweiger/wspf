@@ -17,5 +17,9 @@ if (-not (Test-Path $gradle)) {
 }
 
 Write-Host "gradle $($GradleArgs -join ' ') (JAVA_HOME=$env:JAVA_HOME)"
-& $gradle @GradleArgs -p $root --console=plain
+# --no-daemon: постоянный демон Gradle в этом окружении зависает на
+# handoff'е «клиент → демон» (демон-лог полон только heartbeat'ом,
+# сборка не начинается; лечится только убийством java-процессов).
+# Разовый JVM стартует медленно, зато сборка детерминированно идёт.
+& $gradle @GradleArgs -p $root --console=plain --no-daemon
 exit $LASTEXITCODE

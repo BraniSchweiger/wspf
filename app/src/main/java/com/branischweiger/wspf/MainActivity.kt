@@ -5,10 +5,12 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,12 +48,17 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,13 +71,16 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ripple
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -92,6 +103,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -109,6 +121,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -209,6 +223,68 @@ fun MainScreen(store: RuleStore) {
         }
     }
 
+    // --- настройки: фоновый режим + экран настроек ---
+    val settingsPrefs = remember {
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    }
+    var backgroundMode by remember {
+        mutableStateOf(settingsPrefs.getBoolean("background", true))
+    }
+    var showSettings by remember { mutableStateOf(false) }
+    var updateCheckBusy by remember { mutableStateOf(false) }
+    // тик возврата в приложение: при ON_RESUME перепроверяем порты заново
+    var resumeTick by remember { mutableIntStateOf(0) }
+    // счётчик скачиваний GitHub (сумма download_count всех APK-ассетов
+    // последнего релиза): грузим при входе в настройки, ошибки тихие
+    var downloads by remember { mutableStateOf<Int?>(null) }
+    var downloadsLoading by remember { mutableStateOf(false) }
+
+    // экран настроек существует только в портретном виде (решение
+    // пользователя): при входе фиксируем портрет, при выходе — снимаем
+    LaunchedEffect(showSettings) {
+        view.context.findActivity()?.requestedOrientation =
+            if (showSettings) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+    }
+
+    // счётчик скачиваний GitHub обновляется при каждом входе в настройки
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            downloadsLoading = true
+            val fetched = withContext(Dispatchers.IO) {
+                UpdateChecker.fetchTotalDownloads()
+            }
+            if (fetched != null) downloads = fetched
+            downloadsLoading = false
+        }
+    }
+
+    // перепроверка портов при возврате в приложение + остановка проброса
+    // при уходе с экрана, если фоновый режим выключен
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumeTick++
+                Lifecycle.Event.ON_STOP -> {
+                    val act = view.context.findActivity()
+                    if (!backgroundMode &&
+                        act?.isChangingConfigurations != true &&
+                        ServiceState.running.value
+                    ) {
+                        stopForwardService(context)
+                    }
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val saved = store.rules.value
     var drafts by rememberSaveable {
         mutableStateOf(
@@ -236,19 +312,17 @@ fun MainScreen(store: RuleStore) {
 
     // для каждого черновика: слушается ли локальный порт и какой внешний
     // предложить (следующий свободный после локального, не пересекающийся
-    // с портами других правил). Ключ — только порты: ввод названия не
-    // перезапускает проверку.
+    // с портами других правил). Предложения пересчитываются при смене
+    // портов и возврате в приложение; локальные порты ещё и ПЕРИОДИЧЕСКИ
+    // перепроверяются (раз в 3 с) — слушающее приложение могло стартовать
+    // после wspf, и раньше «галочка» не появлялась.
     val probeKey = drafts.map { Triple(it.id, it.localPort, it.externalPort) }
-    LaunchedEffect(probeKey) {
+    LaunchedEffect(probeKey, resumeTick) {
         val manualExts = drafts.mapNotNull { it.externalPort.toIntOrNull() }
-        var newProbes = emptyMap<Long, String>()
         var newSuggestions = emptyMap<Long, Int?>()
         for (d in drafts) {
             val p = d.localPort.toIntOrNull()
             if (p == null || p !in 1..65534) continue
-            newProbes = newProbes + (d.id to "checking")
-            probes = newProbes
-            newProbes = newProbes + (d.id to if (PortProber.isListening(p)) "ok" else "fail")
             val used = drafts.filter { it.id != d.id }
                 .mapNotNull { it.localPort.toIntOrNull() } + manualExts
             var candidate = p + 1
@@ -257,8 +331,37 @@ fun MainScreen(store: RuleStore) {
             ) candidate++
             newSuggestions = newSuggestions + (d.id to candidate.takeIf { it <= 65535 })
         }
-        probes = newProbes
         suggestions = newSuggestions
+
+        var newProbes = emptyMap<Long, String>()
+        for (d in drafts) {
+            val p = d.localPort.toIntOrNull()
+            if (p == null || p !in 1..65534) continue
+            newProbes = newProbes + (d.id to "checking")
+            probes = newProbes
+            newProbes = newProbes + (d.id to if (PortProber.isListening(p)) "ok" else "fail")
+        }
+        probes = newProbes
+
+        // тихая периодическая перепроверка локальных портов
+        while (true) {
+            delay(3_000)
+            val updated = newProbes.toMutableMap()
+            var changed = false
+            for (d in drafts) {
+                val p = d.localPort.toIntOrNull() ?: continue
+                if (p !in 1..65534) continue
+                val res = if (PortProber.isListening(p)) "ok" else "fail"
+                if (updated[d.id] != res) {
+                    updated[d.id] = res
+                    changed = true
+                }
+            }
+            if (changed) {
+                newProbes = updated
+                probes = updated
+            }
+        }
     }
 
     // внешние порты, вручную введённые более чем в одном правиле
@@ -367,6 +470,38 @@ fun MainScreen(store: RuleStore) {
         // без валидных правил кнопка молчит — ошибки видны в карточках
     }
 
+    // ручная проверка обновлений с экрана настроек
+    val checkUpdates: () -> Unit = {
+        if (!updateCheckBusy) {
+            updateCheckBusy = true
+            scope.launch {
+                val tag = withContext(Dispatchers.IO) {
+                    UpdateChecker.checkLatestVersion(BuildConfig.VERSION_NAME)
+                }
+                updateCheckBusy = false
+                if (tag != null) {
+                    newVersion = tag
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Новых версий не найдено (или нет сети)",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    // переключение фонового режима: выключили при работающем пробросе —
+    // сразу останавливаем (дальше он не перезапустится при уходе с экрана)
+    val setBackgroundMode: (Boolean) -> Unit = { enabled ->
+        backgroundMode = enabled
+        settingsPrefs.edit().putBoolean("background", enabled).apply()
+        if (!enabled && ServiceState.running.value) {
+            stopForwardService(context)
+        }
+    }
+
     // весь UI — функция от темы: в анимации два слоя используют одни
     // и те же поднятые состояния и эффекты MainScreen
     val body: @Composable (Boolean) -> Unit = { dark ->
@@ -374,6 +509,31 @@ fun MainScreen(store: RuleStore) {
             val focusManager = LocalFocusManager.current
             val keyboard = LocalSoftwareKeyboardController.current
             Scaffold { padding ->
+                if (showSettings) {
+                    SettingsScreen(
+                        backgroundMode = backgroundMode,
+                        onBackgroundChange = setBackgroundMode,
+                        updateCheckBusy = updateCheckBusy,
+                        onCheckUpdates = checkUpdates,
+                        downloads = downloads,
+                        downloadsLoading = downloadsLoading,
+                        onOpenReleases = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(UpdateChecker.RELEASES_PAGE),
+                                    )
+                                )
+                            }
+                        },
+                        onBack = { showSettings = false },
+                        modifier = Modifier
+                            .padding(padding)
+                            .statusBarsPadding()
+                            .navigationBarsPadding(),
+                    )
+                } else {
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
@@ -406,6 +566,11 @@ fun MainScreen(store: RuleStore) {
                                 AppHeader(
                                     dark,
                                     toggleTheme,
+                                    onSettingsClick = {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                        showSettings = true
+                                    },
                                     stacked = true,
                                     onTogglePlaced = { toggleCenter = it },
                                 )
@@ -453,6 +618,11 @@ fun MainScreen(store: RuleStore) {
                             AppHeader(
                                 dark,
                                 toggleTheme,
+                                onSettingsClick = {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                    showSettings = true
+                                },
                                 onTogglePlaced = { toggleCenter = it },
                             )
                             Spacer(Modifier.height(16.dp))
@@ -481,6 +651,7 @@ fun MainScreen(store: RuleStore) {
                             )
                         }
                     }
+                }
                 }
             }
 
@@ -552,6 +723,7 @@ fun MainScreen(store: RuleStore) {
 private fun AppHeader(
     dark: Boolean,
     onToggleTheme: () -> Unit,
+    onSettingsClick: () -> Unit,
     onTogglePlaced: (Offset) -> Unit,
     stacked: Boolean = false,
 ) {
@@ -560,6 +732,19 @@ private fun AppHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            IconButton(
+                onClick = onSettingsClick,
+                colors = IconButtonDefaults.iconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+            ) {
+                Icon(
+                    Icons.Outlined.Settings,
+                    contentDescription = "Настройки",
+                    modifier = Modifier.size(20.dp),
+                )
+            }
             IconButton(
                 onClick = onToggleTheme,
                 modifier = Modifier.onGloballyPositioned { coords ->
@@ -1054,6 +1239,192 @@ private fun TrafficChip(text: String) {
 
 /** Зелёный «всё хорошо» для проверенных портов (одинаков в обеих темах). */
 private val FwdOkColor = Color(0xFF2E9E44)
+
+/** Заголовок секции на экране настроек. */
+@Composable
+private fun SettingsSection(title: String) {
+    Text(
+        title.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        letterSpacing = 0.7.sp,
+        // как в макете: .ssection имеет собственный padding-top 8px,
+        // а расстояние до карточек даёт общий gap 12px колонки
+        modifier = Modifier.padding(start = 6.dp, top = 8.dp),
+    )
+}
+
+/** Строка-карточка экрана настроек (как в макете: иконка-кружок + заголовок + описание). */
+@Composable
+private fun SettingsRow(
+    icon: @Composable () -> Unit,
+    title: String,
+    description: String,
+    trailing: @Composable () -> Unit,
+    onClick: (() -> Unit)? = null,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            trailing()
+        }
+    }
+}
+
+/** Экран настроек: фоновый режим, ручная проверка обновлений, релизы GitHub. */
+@Composable
+private fun SettingsScreen(
+    backgroundMode: Boolean,
+    onBackgroundChange: (Boolean) -> Unit,
+    updateCheckBusy: Boolean,
+    onCheckUpdates: () -> Unit,
+    downloads: Int?,
+    downloadsLoading: Boolean,
+    onOpenReleases: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        // как в макете: .sbody — flex column с gap 12px между всеми
+        // элементами (заголовки секций и карточки-строки)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Назад",
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Text(
+                "Настройки",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+
+        SettingsSection("Проброс")
+        SettingsRow(
+            icon = {
+                Icon(
+                    Icons.Outlined.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            title = "Работать в фоне",
+            description = "Продолжать проброс, когда приложение свёрнуто или закрыто",
+            trailing = {
+                Switch(checked = backgroundMode, onCheckedChange = onBackgroundChange)
+            },
+        )
+
+        SettingsSection("Обновления")
+        SettingsRow(
+            icon = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_action_restart),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            title = "Проверить обновления",
+            description = if (updateCheckBusy) {
+                "Проверяю…"
+            } else {
+                "Установлена версия ${BuildConfig.VERSION_NAME} · GitHub Releases"
+            },
+            trailing = {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            onClick = onCheckUpdates,
+        )
+        SettingsRow(
+            icon = {
+                Icon(
+                    Icons.Outlined.OpenInNew,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            title = "Релизы GitHub",
+            description = "Открыть страницу релизов в браузере",
+            trailing = {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            onClick = onOpenReleases,
+        )
+        SettingsRow(
+            icon = {
+                Icon(
+                    painter = painterResource(R.drawable.ic_github),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            title = "Скачивания GitHub",
+            description = when {
+                downloads != null ->
+                    "$downloads раз · все APK всех релизов"
+                downloadsLoading -> "Загружаю…"
+                else -> "Счётчик недоступен (нет сети)"
+            },
+            trailing = {},
+        )
+    }
+}
 
 fun formatBytes(b: Long): String = when {
     b < 1024 -> "$b Б"

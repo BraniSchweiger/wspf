@@ -34,6 +34,15 @@ class ForwardService : Service() {
 
     private val store: RuleStore by lazy { (application as PortForwardsApp).ruleStore }
 
+    /**
+     * Персистентный флаг работы проброса: ServiceState.running живёт только
+     * в памяти процесса, а плитка Quick Settings и экран настроек должны
+     * знать состояние и после перезапуска процесса/выгрузки окна.
+     */
+    private val statePrefs by lazy {
+        getSharedPreferences("service", Context.MODE_PRIVATE)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -62,6 +71,7 @@ class ForwardService : Service() {
 
         startWatchers()
         ServiceState.setRunning(true)
+        statePrefs.edit().putBoolean("running", true).apply()
         return START_STICKY
     }
 
@@ -103,6 +113,7 @@ class ForwardService : Service() {
     override fun onDestroy() {
         ServiceState.setRunning(false)
         ServiceState.setWifiIp(null)
+        statePrefs.edit().putBoolean("running", false).apply()
         watchJob?.cancel()
         rulesJob?.cancel()
         scope.cancel()
